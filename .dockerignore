@@ -1,0 +1,26 @@
+# Dependencies & build artifacts (rebuilt inside multi-stage Docker build)
+node_modules/
+dist/
+dist-server/
+build/
+coverage/
+
+# Local runtime state & secrets (never bake secrets into container images)
+data/
+.env
+.env.*
+!.env.example
+
+# VCS, editor & OS artifacts
+.git/
+.gitignore
+.DS_Store
+*.log
+.vscode/
+.idea/
+
+# Test suites & container orchestration files
+**/*.test.ts
+**/*.test.mjs
+Dockerfile
+docker-compose.yml

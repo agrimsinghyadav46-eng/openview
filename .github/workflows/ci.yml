@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '22'
+
+jobs:
+  verify:
+    name: Typecheck, audit, tests, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - name: Typecheck
+        run: npx tsc --noEmit
+      - name: Dependency audit (high and critical)
+        run: npm audit --omit=dev --audit-level=high
+      - name: Unit, integration and concurrency tests
+        run: npm test
+        env:
+          PGLITE_MEMORY: 'true'
+          DISABLE_LIVE_FEEDS: 'true'
+          MASTER_ENCRYPTION_KEY: ${{ secrets.CI_MASTER_ENCRYPTION_KEY || '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' }}
+      - name: Build client and server
+        run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build
+          path: |
+            dist
+            dist-server
+          retention-days: 3
+
+  docker:
+    name: Docker multi-stage build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: tv-ultra:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  e2e:
+    name: E2E and bundle smoke (PostgreSQL 16, Redis 7)
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: tv_ultra
+          POSTGRES_PASSWORD: ci_only_password
+          POSTGRES_DB: tv_ultra
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tv_ultra -d tv_ultra"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      NODE_ENV: production
+      PORT: '3000'
+      DATABASE_URL: postgresql://tv_ultra:ci_only_password@localhost:5432/tv_ultra
+      REDIS_URL: redis://localhost:6379
+      MASTER_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+      METRICS_TOKEN: ci-metrics-token
+      APP_URL: http://127.0.0.1:3000
+      CORS_ORIGIN: http://127.0.0.1:3000
+      SESSION_COOKIE_SECURE: 'false'
+      DISABLE_LIVE_FEEDS: 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: build
+      - name: Start compiled bundle
+        run: |
+          node dist-server/server.mjs > server.log 2>&1 &
+          echo $! > server.pid
+      - name: Smoke check /healthz, /readyz and /metrics
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3000/healthz > /dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:3000/healthz
+          curl -fsS http://127.0.0.1:3000/readyz
+          curl -fsS -H "Authorization: Bearer ${METRICS_TOKEN}" http://127.0.0.1:3000/metrics | head -n 5
+      - name: E2E tests against the running bundle
+        run: npm run test:e2e
+        env:
+          E2E_BASE_URL: http://127.0.0.1:3000
+          E2E_SKIP_WEBSERVER: '1'
+      - name: Stop server and show log
+        if: always()
+        run: |
+          kill "$(cat server.pid)" 2>/dev/null || true
+          tail -n 100 server.log || true
